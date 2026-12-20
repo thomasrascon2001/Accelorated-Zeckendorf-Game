@@ -8,42 +8,67 @@
 #include <mutex>
 #include <thread>
 
-//Usage: ./retrograde [n]
-//       ./retrograde --range FROM TO [--only-player2] [--threads N]
-//Builds the graph for n tokens and colors it from the end back to the start (see Retrograde.hpp),
-//which says who has the winning strategy for n without assuming or guessing anything.
-//Prints whether Player 1 (the first to move from the start state) wins, and how many states
-//are winning and losing. The default n is 30.
+//Usage: ./retrograde [n] [--graph]
+//       ./retrograde --range FROM TO [--only-player2] [--threads N] [--graph]
+//Colors the game for n tokens from the end back to the start (see Retrograde.hpp), which says
+//who has the winning strategy for n without assuming or guessing anything. Prints whether
+//Player 1 (the first to move from the start state) wins, and the winning first move when there
+//is one. The default n is 30.
+//By default it uses row compression with reverse marking (Tony Newton), which never builds the
+//graph: the states that differ only in their ones and twos form a row with at most one losing
+//state, and a sweep over the rows from the end finds it. It prints how many rows there are and
+//how many have a losing state. n = 240 takes a few seconds; n is limited to 1023.
+//--graph builds the whole graph and colors it state by state instead, and prints how many states
+//are winning and losing. It is the older, slower way, and runs out of memory at a few hundred.
 //--range does that for every n from FROM to TO and prints one line each, then lists the n where
 //Player 2 wins, which the paper's Conjecture 1.6 says stop after n = 9.
 //--only-player2 prints just the lines where Player 2 wins.
 //--threads N solves the values of n in a range on N threads, one n per thread at a time. Every n
-//builds its own graph, so they do not share anything. The default (and --threads 0) is half the
+//is solved on its own, so they do not share anything. The default (and --threads 0) is half the
 //logical cores, because building graphs allocates heavily and more threads were slower. The lines
 //are still printed in order of n, each as soon as it and every smaller n are done.
 //Build: g++ -O2 -std=c++17 -pthread -o retrograde Retrograde.cpp ZeckGame.cpp
 
 struct Outcome {
     bool player1Wins;
-    long wins;
-    long losses;
+    int firstMove;      //Size of the winning first C1 batch, 0 when Player 2 wins, -1 in --graph mode
+    long wins;          //--graph: winning states. Rows: rows with a losing state
+    long losses;        //--graph: losing states. Rows: rows with no losing state
+    long long states;   //States in the game. --graph colored each one; rows covered them without visiting them
+    long markings;      //Rows only
     double seconds;
 };
 
-static Outcome solveFor(int n) {
+static Outcome solveWithGraph(int n) {
     ZeckGraph graph(n, 10000);
     graph.build();
     auto start = std::chrono::steady_clock::now();
     auto winning = solveBackwards(graph.getColumns());
     double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 
-    Outcome outcome{(bool)winning[0][0], 0, 0, seconds};
+    Outcome outcome{(bool)winning[0][0], -1, 0, 0, 0, 0, seconds};
     for(const auto& col : winning){
         for(char w : col){
             (w ? outcome.wins : outcome.losses)++;
         }
     }
+    outcome.states = outcome.wins + outcome.losses;
     return outcome;
+}//EOF solveWithGraph
+
+
+static Outcome solveWithRows(int n) {
+    auto start = std::chrono::steady_clock::now();
+    RowSolver solver(n);
+    solver.solve();
+    double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    return Outcome{solver.startLoser > 0, solver.startLoser, solver.losingRows,
+                   solver.rows - solver.losingRows, solver.states, solver.markings, seconds};
+}//EOF solveWithRows
+
+
+static Outcome solveFor(int n, bool useGraph) {
+    return useGraph ? solveWithGraph(n) : solveWithRows(n);
 }//EOF solveFor
 
 
@@ -51,6 +76,7 @@ int main(int argc, char* argv[]) {
     int n = 30;
     bool range = false;
     bool onlyPlayer2 = false;
+    bool useGraph = false;
     int from = 0, to = 0;
     //Building a graph allocates heavily, and it is most of the time, so more threads than about half
     //the logical cores did not help: on a machine with 4 performance and 4 efficiency cores,
@@ -82,6 +108,9 @@ int main(int argc, char* argv[]) {
         else if(strcmp(argv[i], "--only-player2") == 0){
             onlyPlayer2 = true;
         }
+        else if(strcmp(argv[i], "--graph") == 0){
+            useGraph = true;
+        }
         else if(argv[i][0] == '-'){
             printf("Unknown option: %s\n", argv[i]);
             return 1;
@@ -95,11 +124,27 @@ int main(int argc, char* argv[]) {
         }
     }
 
+    if(!useGraph && (range ? to : n) > RowSolver::MAX_N){
+        int big = range ? to : n;
+        printf("Row compression handles n up to %d. Use --graph for larger n (it will need a lot of memory).\n", RowSolver::MAX_N);
+        printf("n = %d has %s states.\n", big, RowSolver::toString(RowSolver::countStates(big)).c_str());
+        return 1;
+    }
+
     if(!range){
-        Outcome outcome = solveFor(n);
+        Outcome outcome = solveFor(n, useGraph);
         printf("n = %d: Player %d wins\n", n, outcome.player1Wins ? 1 : 2);
-        printf("%ld states: %ld winning, %ld losing (colored in %.3f s)\n", outcome.wins + outcome.losses,
-               outcome.wins, outcome.losses, outcome.seconds);
+        if(useGraph){
+            printf("%lld states: %ld winning, %ld losing (colored in %.3f s)\n", outcome.states,
+                   outcome.wins, outcome.losses, outcome.seconds);
+        }
+        else{
+            if(outcome.player1Wins){
+                printf("The winning first move is C1 made %d time%s\n", outcome.firstMove, outcome.firstMove == 1 ? "" : "s");
+            }
+            printf("%ld rows covering %lld states: %ld rows with a losing state, %ld without, %ld markings (solved in %.3f s)\n",
+                   outcome.wins + outcome.losses, outcome.states, outcome.wins, outcome.losses, outcome.markings, outcome.seconds);
+        }
         return 0;
     }
 
@@ -117,7 +162,7 @@ int main(int argc, char* argv[]) {
 
     auto work = [&]() {
         for(int i = next++; i < count; i = next++){
-            Outcome outcome = solveFor(from + i);
+            Outcome outcome = solveFor(from + i, useGraph);
             std::lock_guard<std::mutex> guard(lock);
             outcomes[i] = outcome;
             done[i] = 1;
@@ -142,8 +187,14 @@ int main(int argc, char* argv[]) {
             player2Wins.push_back(m);
         }
         if(!onlyPlayer2 || !outcome.player1Wins){
-            printf("n = %d: Player %d wins (%ld states, %ld winning, %ld losing, %.3f s)\n", m,
-                   outcome.player1Wins ? 1 : 2, outcome.wins + outcome.losses, outcome.wins, outcome.losses, outcome.seconds);
+            if(useGraph){
+                printf("n = %d: Player %d wins (%lld states, %ld winning, %ld losing, %.3f s)\n", m,
+                       outcome.player1Wins ? 1 : 2, outcome.states, outcome.wins, outcome.losses, outcome.seconds);
+            }
+            else{
+                printf("n = %d: Player %d wins (first move C1 x %d, %ld rows, %lld states, %ld losing rows, %.3f s)\n", m,
+                       outcome.player1Wins ? 1 : 2, outcome.firstMove, outcome.wins + outcome.losses, outcome.states, outcome.wins, outcome.seconds);
+            }
             fflush(stdout);
         }
     }

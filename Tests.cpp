@@ -838,6 +838,61 @@ static void testBackwardsSweepMatchesDefinition() {
 }
 
 
+// Row compression must color every state the same as the state-by-state sweep: a state is losing
+// exactly when its b (twos) is the losing index of its row. Every state of mass n is reachable,
+// so the graph has every row and the rows cover every state. It must also agree with the archived
+// results of Tony Newton's reverse.cpp (the first winning move, rows and losing rows).
+static void testRowSolverMatchesSweep() {
+    for(int n : {1, 2, 3, 4, 5, 8, 9, 20, 30, 45}){
+        ZeckGraph g(n, 10000);
+        g.build();
+        auto& cols = g.getColumns();
+        auto winning = solveBackwards(cols);
+
+        RowSolver solver(n);
+        solver.solve(true);
+        CHECK((solver.startLoser > 0) == (bool)winning[0][0], "n = %d: rows and sweep disagree on the start state", n);
+        CHECK(solver.rows == (long)solver.losers.size(), "n = %d: %ld rows but %zu kept", n, solver.rows, solver.losers.size());
+
+        set<uint64_t> keys;
+        long states = 0, losing = 0;
+        for(int col = 0; col < (int)cols.size(); ++col){
+            for(int row = 0; row < (int)cols[col].size(); ++row){
+                const vector<Bin>& bins = cols[col][row]->bins;
+                uint64_t key = solver.key(bins);
+                keys.insert(key);
+                ++states;
+                auto found = solver.losers.find(key);
+                CHECK(found != solver.losers.end(), "n = %d, state (%d, %d): its row was never solved", n, col, row);
+                bool rowSaysLosing = found != solver.losers.end() && found->second == RowSolver::twos(bins);
+                CHECK(rowSaysLosing == !winning[col][row], "n = %d, state (%d, %d): rows and sweep disagree", n, col, row);
+                losing += !winning[col][row];
+            }
+        }
+        CHECK((long)keys.size() == solver.rows, "n = %d: the graph has %zu rows, the solver %ld", n, keys.size(), solver.rows);
+        CHECK(states == solver.states, "n = %d: the graph has %ld states, the rows cover %lld", n, states, solver.states);
+        CHECK((unsigned __int128)states == RowSolver::countStates(n), "n = %d: countStates disagrees with the graph", n);
+        CHECK(losing == solver.losingRows, "n = %d: %ld losing states but %ld losing rows", n, losing, solver.losingRows);
+
+        //Without keeping the rows the counts must be the same, and the solver must be reusable
+        solver.solve();
+        CHECK(solver.losers.empty() && (long)keys.size() == solver.rows && losing == solver.losingRows,
+              "n = %d: solving again without keeping rows changed the counts", n);
+    }
+
+    //n, winning first C1 batch (0 when Player 2 wins), rows, losing rows, from reverse_results.csv
+    struct Archived { int n, firstMove; long rows, losingRows; };
+    for(Archived a : {Archived{9, 0, 7, 6}, Archived{20, 9, 35, 26}, Archived{60, 9, 1146, 837},
+                      Archived{88, 14, 5482, 3920}, Archived{100, 17, 9692, 6845}, Archived{140, 55, 48241, 33872}}){
+        RowSolver solver(a.n);
+        solver.solve();
+        CHECK(solver.startLoser == a.firstMove, "n = %d: first move %d, archived %d", a.n, solver.startLoser, a.firstMove);
+        CHECK(solver.rows == a.rows, "n = %d: %ld rows, archived %ld", a.n, solver.rows, a.rows);
+        CHECK(solver.losingRows == a.losingRows, "n = %d: %ld losing rows, archived %ld", a.n, solver.losingRows, a.losingRows);
+    }
+}
+
+
 // A search on several threads must reach the same answer as one thread for every start state, in
 // the exact and the infinite modes, with and without seeding, and a solver has to be reusable
 // afterwards (nothing stays colored, no guess states stand) whatever happened, including giving up.
@@ -1280,6 +1335,7 @@ int main() {
     testSeveralAssumptions();
     testBatchMatchesSequential();
     testBackwardsSweepMatchesDefinition();
+    testRowSolverMatchesSweep();
     testLargeNGraphsAreBuilt();
     testSearchThreadsHaveABigStack();
     testParallelSearchMatchesSequential();
